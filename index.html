@@ -5,6 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>Levantamento de Orçamento Solar</title>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/pdf-lib/1.17.1/pdf-lib.min.js"></script>
 <style>
 :root{--bg:#f3f5f9;--surface:#fff;--text:#16202e;--muted:#5d6b80;--line:#dde3ec;--brand:#f59e0b;--brand-ink:#3a2500;--side:#14213d;--side-text:#e8edf7;--ok:#15803d;--err:#b91c1c;color-scheme:light;box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}
 @media (prefers-color-scheme:dark){:root:not([data-theme="light"]){--bg:#0e1522;--surface:#172033;--text:#e8edf7;--muted:#97a6bf;--line:#2a3750;--brand:#fbbf24;--brand-ink:#2b1c00;--side:#0a1020;--side-text:#e8edf7;--ok:#4ade80;--err:#f87171;color-scheme:dark}}
@@ -81,7 +82,7 @@ button.link{padding:8px 12px;font-size:13px}
     <label class="drop" for="anexos">Toque para anexar fotos ou PDF da conta de luz<br><span style="font-size:12px">Pode escolher vários arquivos (imagens são reduzidas automaticamente)</span>
       <input id="anexos" type="file" multiple accept="image/*,application/pdf"></label>
     <ul id="flist"></ul>
-    <div class="hint">Os anexos chegam no e-mail junto com o PDF. Limite total: 9 MB.</div>
+    <div class="hint">Os anexos entram no próprio PDF, nas páginas seguintes, com o consumo descrito abaixo de cada um. Limite total: 9 MB.</div>
   </div>
 
   <div class="card">
@@ -119,7 +120,7 @@ button.link{padding:8px 12px;font-size:13px}
     return v;
   }
 
-  function lines(v){return [['Nome',v.nome],['Telefone',v.tel],['Tipo de telhado',v.telhado],['Consumo mensal',fmt(v.m)+' kW'],['Consumo anual',fmt(v.a)+' kW'],['Anexos',anexos.length?anexos.length+' arquivo(s) enviados junto':'Nenhum']]}
+  function lines(v){return [['Nome',v.nome],['Telefone',v.tel],['Tipo de telhado',v.telhado],['Consumo mensal',fmt(v.m)+' kW'],['Consumo anual',fmt(v.a)+' kW'],['Anexos',anexos.length?anexos.length+' arquivo(s) nas páginas seguintes':'Nenhum']]}
 
   function buildPdf(v){
     var J=window.jspdf&&window.jspdf.jsPDF;if(!J)return null;
@@ -174,32 +175,77 @@ button.link{padding:8px 12px;font-size:13px}
     e.target.value='';renderList();
   });
 
-  function pdfFile(v){
-    var doc=buildPdf(v);if(!doc)return null;
-    var nome=v.nome.normalize('NFD').replace(/[\u0300-\u036f]/g,'').replace(/[^a-zA-Z0-9]+/g,'-').replace(/^-|-$/g,'').toLowerCase()||'cliente';
-    return new File([doc.output('blob')],'orcamento-'+nome+'.pdf',{type:'application/pdf'});
+  function safe(t){return String(t).replace(/[^\x20-\x7E\u00A0-\u00FF]/g,'?')}
+  async function mergeAnexos(buf,v){
+    var L=window.PDFLib;
+    var out=await L.PDFDocument.load(buf);
+    var font=await out.embedFont(L.StandardFonts.Helvetica);
+    var bold=await out.embedFont(L.StandardFonts.HelveticaBold);
+    var W=595.28,H=841.89,M=36,CAP=84,total=anexos.length;
+    function page(idx,name){
+      var pg=out.addPage([W,H]);
+      pg.drawRectangle({x:0,y:0,width:W,height:CAP,color:L.rgb(0.95,0.96,0.98)});
+      pg.drawRectangle({x:0,y:CAP,width:W,height:2,color:L.rgb(0.96,0.62,0.04)});
+      pg.drawText(safe('Anexo '+idx+' de '+total+' - '+name).slice(0,90),{x:M,y:CAP-22,size:9,font:font,color:L.rgb(0.36,0.42,0.5)});
+      pg.drawText('Consumo mensal: '+safe(fmt(v.m))+' kW',{x:M,y:CAP-44,size:13,font:bold,color:L.rgb(0.08,0.13,0.24)});
+      pg.drawText('Consumo anual: '+safe(fmt(v.a))+' kW',{x:M,y:CAP-64,size:13,font:bold,color:L.rgb(0.08,0.13,0.24)});
+      pg.drawText(safe('Cliente: '+v.nome).slice(0,60),{x:W/2,y:CAP-44,size:10,font:font,color:L.rgb(0.08,0.13,0.24)});
+      return pg;
+    }
+    function place(pg,w,h,draw){
+      var aw=W-2*M,ah=H-CAP-2*M,k=Math.min(aw/w,ah/h);
+      var dw=w*k,dh=h*k;
+      draw({x:(W-dw)/2,y:CAP+M+(ah-dh)/2,width:dw,height:dh});
+    }
+    for(var i=0;i<anexos.length;i++){
+      var x=anexos[i],ab=await x.arrayBuffer();
+      if(x.type==='application/pdf'){
+        var src=await L.PDFDocument.load(ab,{ignoreEncryption:true});
+        var idx=[];for(var q=0;q<src.getPageCount();q++)idx.push(q);
+        var embs=await out.embedPdf(src,idx);
+        for(var p=0;p<embs.length;p++){
+          (function(e){var pg=page(i+1,x.name);place(pg,e.width,e.height,function(r){pg.drawPage(e,r)})})(embs[p]);
+        }
+      }else{
+        var img=/png/.test(x.type)?await out.embedPng(ab):await out.embedJpg(ab);
+        (function(im){var pg=page(i+1,x.name);place(pg,im.width,im.height,function(r){pg.drawImage(im,r)})})(img);
+      }
+    }
+    return await out.save();
   }
 
-  $('bDown').addEventListener('click',function(){
+  async function pdfFile(v){
+    var doc=buildPdf(v);
+    if(!doc){msg('Não consegui carregar o gerador de PDF. Verifique a internet e recarregue.',false);return null}
+    var bytes=doc.output('arraybuffer');
+    if(anexos.length){
+      if(!window.PDFLib){msg('Não consegui carregar o módulo de anexos. Verifique a internet e recarregue.',false);return null}
+      try{bytes=await mergeAnexos(bytes,v)}
+      catch(e){msg('Não consegui incluir um dos anexos no PDF. Tente trocar o arquivo por uma foto ou PDF comum.',false);return null}
+    }
+    var nome=v.nome.normalize('NFD').replace(/[\u0300-\u036f]/g,'').replace(/[^a-zA-Z0-9]+/g,'-').replace(/^-|-$/g,'').toLowerCase()||'cliente';
+    return new File([bytes],'orcamento-'+nome+'.pdf',{type:'application/pdf'});
+  }
+
+  $('bDown').addEventListener('click',async function(){
     var v=read();if(!v)return;
-    var f=pdfFile(v);if(!f){msg('Não consegui carregar o gerador de PDF. Verifique a internet e recarregue.',false);return}
+    var f=await pdfFile(v);if(!f)return;
     var a=document.createElement('a');a.href=URL.createObjectURL(f);a.download=f.name;document.body.appendChild(a);a.click();a.remove();
     msg('PDF baixado.',true);
   });
 
   $('bSend').addEventListener('click',async function(){
     var v=read();if(!v)return;
-    var f=pdfFile(v);if(!f){msg('Não consegui carregar o gerador de PDF. Verifique a internet e recarregue.',false);return}
+    var f=await pdfFile(v);if(!f)return;
     var btn=$('bSend');btn.disabled=true;btn.textContent='Enviando…';
     var fd=new FormData();
     fd.append('_subject','Levantamento solar - '+v.nome);
     fd.append('_captcha','false');
     fd.append('_template','table');
     lines(v).forEach(function(r){fd.append(r[0],r[1])});
-    var total=f.size;anexos.forEach(function(x){total+=x.size});
+    var total=f.size;
     if(total>9*1024*1024){msg('Os anexos passam de 9 MB. Remova algum arquivo ou use fotos menores.',false);btn.disabled=false;btn.textContent='Enviar';return}
     fd.append('attachment',f,f.name);
-    anexos.forEach(function(x,i){fd.append('anexo_'+(i+1),x,x.name)});
     try{
       await fetch('https://formsubmit.co/'+TO,{method:'POST',body:fd,mode:'no-cors'});
       msg('Enviado! O PDF está a caminho de '+TO+'.',true);
